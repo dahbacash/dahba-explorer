@@ -1,0 +1,264 @@
+use crate::blocks::fetch_blocks::TransactionData;
+use crate::checkpoint::{CheckpointBlock, CheckpointOrigin};
+use crate::settings::Settings;
+use crate::web::model::metrics::Metrics;
+use crossbeam_queue::ArrayQueue;
+use futures_util::{StreamExt, stream};
+use indexmap::IndexSet;
+use kaspa_hashes::Hash as KaspaHash;
+use log::{debug, info, trace, warn};
+use moka::sync::Cache;
+use simply_kaspa_cli::cli_args::{CliDisable, CliField};
+use simply_kaspa_database::client::KaspaDbClient;
+use simply_kaspa_database::models::address_transaction::AddressTransaction;
+use simply_kaspa_database::models::script_transaction::ScriptTransaction;
+use simply_kaspa_database::models::transaction::Transaction;
+use simply_kaspa_mapping::mapper::KaspaDbMapper;
+use simply_kaspa_signal::signal_handler::SignalHandler;
+use std::cmp::min;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+use tokio::task;
+use tokio::time::sleep;
+
+pub async fn process_transactions(
+    settings: Settings,
+    signal_handler: SignalHandler,
+    metrics: Arc<RwLock<Metrics>>,
+    txs_queue: Arc<ArrayQueue<TransactionData>>,
+    checkpoint_queue: Arc<ArrayQueue<CheckpointBlock>>,
+    database: KaspaDbClient,
+    mapper: KaspaDbMapper,
+) {
+    let ttl = settings.cli_args.cache_ttl;
+    let cache_size = settings.net_tps_max as u64 * ttl * 2;
+    let tx_id_cache: Cache<KaspaHash, ()> = Cache::builder().time_to_live(Duration::from_secs(ttl)).max_capacity(cache_size).build();
+
+    let batch_scale = settings.cli_args.batch_scale;
+    let batch_concurrency = settings.cli_args.batch_concurrency;
+    let batch_size = (500f64 * batch_scale) as usize;
+
+    let disable_transactions = settings.cli_args.is_disabled(CliDisable::TransactionsTable);
+    let disable_address_transactions = settings.cli_args.is_disabled(CliDisable::AddressesTransactionsTable);
+    let disable_rejected_transactions = settings.cli_args.is_disabled(CliDisable::RejectedTransactions);
+    let disable_rejected_non_cb_transactions = settings.cli_args.is_disabled(CliDisable::RejectedNonCbTransactions);
+    let exclude_tx_out_script_public_key_address = settings.cli_args.is_excluded(CliField::TxOutScriptPublicKeyAddress);
+    let exclude_tx_out_script_public_key = settings.cli_args.is_excluded(CliField::TxOutScriptPublicKey);
+
+    let mut transactions = vec![];
+    let mut tx_address_transactions: IndexSet<_> = IndexSet::new();
+    let mut tx_script_transactions: IndexSet<_> = IndexSet::new();
+    let mut checkpoint_blocks = vec![];
+    let mut last_commit_time = Instant::now();
+
+    if !disable_address_transactions {
+        if !exclude_tx_out_script_public_key_address {
+            info!("Using addresses_transactions for address transaction mapping");
+        } else if !exclude_tx_out_script_public_key {
+            info!("Using scripts_transactions for address transaction mapping");
+        } else {
+            info!("Address transaction mapping disabled");
+        }
+    } else {
+        info!("Address transaction mapping disabled");
+    }
+
+    while !signal_handler.is_shutdown() {
+        // Dahba: the commit check also runs when nothing came (see process_blocks)
+        let popped = txs_queue.pop();
+        let idle = popped.is_none();
+        if let Some(transaction_data) = popped {
+            checkpoint_blocks.push(CheckpointBlock {
+                origin: CheckpointOrigin::Transactions,
+                hash: transaction_data.block_hash.into(),
+                timestamp: transaction_data.block_timestamp,
+                daa_score: transaction_data.block_daa_score,
+                blue_score: transaction_data.block_blue_score,
+            });
+            for transaction in transaction_data.transactions {
+                if mapper.is_self_send_outputs_only(&transaction) {
+                    continue;
+                }
+                if !disable_rejected_transactions && (!disable_rejected_non_cb_transactions || transaction.subnetwork_id.is_builtin())
+                {
+                    let transaction_id = transaction.verbose_data.as_ref().unwrap().transaction_id;
+                    if tx_id_cache.contains_key(&transaction_id) {
+                        trace!("Known transaction_id {}, keeping block relation only", transaction_id);
+                    } else {
+                        if !disable_transactions {
+                            transactions.push(mapper.map_transaction(&transaction));
+                        }
+                        if !disable_address_transactions {
+                            if !exclude_tx_out_script_public_key_address {
+                                tx_address_transactions.extend(mapper.map_transaction_outputs_address(&transaction));
+                            } else if !exclude_tx_out_script_public_key {
+                                tx_script_transactions.extend(mapper.map_transaction_outputs_script(&transaction));
+                            }
+                        }
+                        tx_id_cache.insert(transaction_id, ());
+                    }
+                }
+            }
+        }
+        {
+            if checkpoint_blocks.len() >= batch_size
+                || (!checkpoint_blocks.is_empty() && Instant::now().duration_since(last_commit_time).as_secs() > 1)
+            {
+                let last_checkpoint = checkpoint_blocks.last().unwrap().clone();
+                let last_block_time = last_checkpoint.timestamp;
+
+                if !disable_rejected_transactions {
+                    // Dahba: the wait only saves writing a transaction twice (the accepted copy is
+                    // written over this one either way). It ends when the virtual chain has not moved
+                    // for ten seconds: on a chain nobody is mining it never gets three seconds ahead.
+                    let mut vcp_seen = None;
+                    let mut vcp_still_since = Instant::now();
+                    loop {
+                        let vcp_daa_score = metrics.read().await.components.virtual_chain_processor.last_block.as_ref().map(|b| b.daa_score);
+                        if let Some(vcp_daa_score) = vcp_daa_score
+                            && vcp_daa_score.saturating_sub(checkpoint_blocks.last().unwrap().daa_score) >= 3 * settings.net_bps as u64
+                        {
+                            break;
+                        }
+                        if vcp_daa_score != vcp_seen {
+                            vcp_seen = vcp_daa_score;
+                            vcp_still_since = Instant::now();
+                        } else if vcp_still_since.elapsed().as_secs() >= 10 {
+                            break;
+                        }
+                        debug!("Transaction processor is waiting for virtual chain processor to catch up...");
+                        sleep(Duration::from_millis(1000)).await;
+                        if signal_handler.is_shutdown() {
+                            return;
+                        }
+                    }
+                    let start_commit_time = Instant::now();
+                    let transactions_len = transactions.len();
+
+                    let tx_handle = task::spawn(insert_txs(batch_scale, batch_concurrency, transactions, false, database.clone()));
+                    let tx_addr_handle = if !exclude_tx_out_script_public_key_address {
+                        task::spawn(insert_tx_addr(
+                            batch_scale,
+                            batch_concurrency,
+                            tx_address_transactions.into_iter().collect(),
+                            database.clone(),
+                        ))
+                    } else {
+                        task::spawn(insert_tx_script(
+                            batch_scale,
+                            batch_concurrency,
+                            tx_script_transactions.into_iter().collect(),
+                            database.clone(),
+                        ))
+                    };
+                    let rows_affected_tx = tx_handle.await.unwrap();
+                    let rows_affected_tx_addr = tx_addr_handle.await.unwrap();
+
+                    let commit_time = Instant::now().duration_since(start_commit_time).as_millis();
+                    let tps = if commit_time > 0 { transactions_len as f64 / commit_time as f64 * 1000f64 } else { 0.0 };
+                    info!(
+                        "Committed {} new txs in {}ms ({:.1} tps, {} adr_tx). Last tx: {}",
+                        rows_affected_tx,
+                        commit_time,
+                        tps,
+                        rows_affected_tx_addr,
+                        chrono::DateTime::from_timestamp_millis(last_block_time as i64 / 1000 * 1000).unwrap()
+                    );
+                    transactions = vec![];
+                    tx_address_transactions = IndexSet::new();
+                    tx_script_transactions = IndexSet::new();
+                }
+
+                let mut metrics = metrics.write().await;
+                metrics.components.transaction_processor.update_last_block(last_checkpoint.into());
+                drop(metrics);
+
+                for checkpoint_block in checkpoint_blocks {
+                    while checkpoint_queue.push(checkpoint_block.clone()).is_err() {
+                        warn!("Checkpoint queue is full");
+                        sleep(Duration::from_secs(1)).await;
+                    }
+                }
+                checkpoint_blocks = vec![];
+                last_commit_time = Instant::now();
+            } else if idle {
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+pub async fn insert_txs(
+    batch_scale: f64,
+    batch_concurrency: i8,
+    values: Vec<Transaction>,
+    upsert_inputs: bool,
+    database: KaspaDbClient,
+) -> u64 {
+    let batch_size = min((250f64 * batch_scale) as u16, 7000) as usize;
+    let key = "transactions";
+    let start_time = Instant::now();
+    debug!("Processing {} {}", values.len(), key);
+    let mut values = values;
+    values.sort_by(|a, b| a.transaction_id.cmp(&b.transaction_id));
+    let chunks: Vec<Vec<_>> = values.chunks(batch_size).map(|c| c.to_vec()).collect();
+    let rows_affected = stream::iter(chunks.into_iter().map(|chunk| {
+        let db = database.clone();
+        async move { db.insert_transactions(&chunk, upsert_inputs).await.unwrap_or_else(|e| panic!("Insert {key} FAILED: {e}")) }
+    }))
+    .buffer_unordered(batch_concurrency as usize)
+    .fold(0, |acc, rows| async move { acc + rows })
+    .await;
+    debug!("Committed {} {} in {}ms", rows_affected, key, start_time.elapsed().as_millis());
+    rows_affected
+}
+
+pub async fn insert_tx_addr(batch_scale: f64, batch_concurrency: i8, values: Vec<AddressTransaction>, database: KaspaDbClient) -> u64 {
+    let batch_size = min((650f64 * batch_scale) as u16, 21000) as usize;
+    let key = "addresses_transactions";
+    let start_time = Instant::now();
+    debug!("Processing {} {}", values.len(), key);
+    let mut values = values;
+    values
+        .sort_by(|a, b| a.address.cmp(&b.address).then(a.block_time.cmp(&b.block_time)).then(a.transaction_id.cmp(&b.transaction_id)));
+    let chunks: Vec<Vec<_>> = values.chunks(batch_size).map(|c| c.to_vec()).collect();
+    let rows_affected = stream::iter(chunks.into_iter().map(|chunk| {
+        let db = database.clone();
+        async move { db.insert_address_transactions(&chunk).await.unwrap_or_else(|e| panic!("Insert {key} FAILED: {e}")) }
+    }))
+    .buffer_unordered(batch_concurrency as usize)
+    .fold(0, |acc, rows| async move { acc + rows })
+    .await;
+    debug!("Committed {} {} in {}ms", rows_affected, key, start_time.elapsed().as_millis());
+    rows_affected
+}
+
+pub async fn insert_tx_script(
+    batch_scale: f64,
+    batch_concurrency: i8,
+    values: Vec<ScriptTransaction>,
+    database: KaspaDbClient,
+) -> u64 {
+    let batch_size = min((800f64 * batch_scale) as u16, 21000) as usize;
+    let key = "scripts_transactions";
+    let start_time = Instant::now();
+    debug!("Processing {} {}", values.len(), key);
+    let mut values = values;
+    values.sort_by(|a, b| {
+        a.script_public_key
+            .cmp(&b.script_public_key)
+            .then(a.block_time.cmp(&b.block_time))
+            .then(a.transaction_id.cmp(&b.transaction_id))
+    });
+    let chunks: Vec<Vec<_>> = values.chunks(batch_size).map(|c| c.to_vec()).collect();
+    let rows_affected = stream::iter(chunks.into_iter().map(|chunk| {
+        let db = database.clone();
+        async move { db.insert_script_transactions(&chunk).await.unwrap_or_else(|e| panic!("Insert {key} FAILED: {e}")) }
+    }))
+    .buffer_unordered(batch_concurrency as usize)
+    .fold(0, |acc, rows| async move { acc + rows })
+    .await;
+    debug!("Committed {} {} in {}ms", rows_affected, key, start_time.elapsed().as_millis());
+    rows_affected
+}
