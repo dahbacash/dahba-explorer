@@ -11,6 +11,10 @@ export const DATABASE_URL = env.DATABASE_URL || 'postgres://postgres:postgres@12
 export const PORT = Number(env.PORT || 8600);
 export const HOST = env.HOST || '127.0.0.1';
 export const WEB_DIR = env.WEB_DIR || new URL('../../web/dist', import.meta.url).pathname;
+// Where the server stands behind a proxy: the header in which that proxy names the address a
+// request came from. The limits by address go by it (server/src/main.js). Unset, they go by the
+// address of the connection itself, which is the visitor's where no proxy stands in front.
+export const VISITOR_HEADER = (env.VISITOR_HEADER || '').toLowerCase();
 
 // The nodes that take connections from outside, and where each stands: "place|latitude|longitude",
 // with ";" between two. The first is the node this server asks. The nodes page puts them on its map.

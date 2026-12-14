@@ -78,6 +78,25 @@ Supply comes from the node (`getCoinSupply`). Reward per block comes from the sc
 `server/src/schedule.js`, the same numbers as the node's `coinbase.rs`: if the schedule changes
 there, change it here.
 
+## Limits
+
+What keeps one visitor, or many at once, from keeping the server busy (`server/src/limits.js`):
+
+- What reads the database or the node for each request (`/api/blocks`, `/api/block`, `/api/txs`,
+  `/api/tx`, `/api/address`, `/api/search`): 60 at once from one internet address, then two a
+  second; past that the answer is 429. The figures every page and listing site asks for
+  (`/api/summary`, the supply paths, `/api/nodes`) are read once for everybody and are not counted.
+- An old block is read at the node, and finding who accepted its reward can take up to 400
+  questions to it. Two such searches run at a time and forty wait; past that the answer is 503
+  at once. What was found is kept for ten minutes, and everybody who asks for the same block in
+  the same moment shares one reading.
+- `/api/live`: six open pages from one address, a thousand in all, and pages that open in the
+  same second share one reading of the database.
+
+Tests: `node --test server/test/limits.test.js` and
+`node --experimental-test-module-mocks --test server/test/load.test.js` (the real server with a
+stand-in node and database that count what they are asked).
+
 ## Build
 
     # indexer (Rust 1.92+; uses ../dahba's libraries)
@@ -98,6 +117,11 @@ The node needs `--utxoindex` (balances) and both `--rpclisten-borsh` (indexer) a
 
 `NETWORK` (mainnet, testnet, devnet, simnet), `NODE_WS` (the node's JSON wRPC, e.g. `ws://127.0.0.1:28110`),
 `DATABASE_URL`, `PORT`, `HOST`, `WEB_DIR`.
+
+`VISITOR_HEADER`: where the server stands behind a proxy, the header in which that proxy names the
+address a request came from (the limits by address go by it). Leave it unset where visitors reach
+the server directly: the limits then go by the address of the connection. Set it only to a header
+the proxy itself writes, since a header a visitor can send would let him pass for anybody.
 
 What the database keeps: `KEEP_BLOCK_DAYS` and `KEEP_REWARD_DAYS` (days, fractions allowed; unset
 or 0 keeps them for good) and `KEEP_NEWEST_BLOCKS` (blocks at the top that are never deleted,

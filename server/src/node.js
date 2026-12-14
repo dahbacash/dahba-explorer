@@ -3,6 +3,20 @@
 import { call } from './rpc.js';
 import { ADDRESS_WORD } from './config.js';
 import * as db from './db.js';
+import { kept, gate } from './limits.js';
+
+// Reading an old block at the node is the slow kind of work here: finding who accepted its reward
+// can take up to 400 questions to the node. So that one page asked for over and over, or many
+// old pages asked for at once, cannot keep the node busy:
+// - who accepted a block's reward is kept for ten minutes once found (a block that has none yet,
+//   the newest, is asked again);
+// - two such searches run at a time and forty wait; past that the answer is "busy" at once;
+// - a block or a transaction read at the node is kept for five seconds, and everybody who asks
+//   for it in the same moment shares one reading.
+const acceptedOnce = kept({ most: 20000, forMs: 600_000, keep: (by) => by !== null });
+const searching = gate({ atOnce: 2, waiting: 40 });
+const blockOnce = kept({ most: 500, forMs: 5000, keep: (b) => b !== null });
+const txOnce = kept({ most: 500, forMs: 5000, keep: (t) => t !== null });
 
 const START = ADDRESS_WORD + '1';
 const isReward = (t) => /^01(00)*$/.test(t.subnetworkId || '');
@@ -55,8 +69,12 @@ function row(t, acceptedBy, waiting) {
  * The block that accepted this block's reward: the next block of the chain after it. A block
  * that is not on the chain has none (its reward transaction is never accepted).
  */
-async function rewardAcceptedBy(verbose) {
-  if (!verbose.isChainBlock) return null;
+function rewardAcceptedBy(verbose) {
+  if (!verbose.isChainBlock) return Promise.resolve(null);
+  return acceptedOnce(verbose.hash, () => searching(() => acceptedBySearch(verbose)));
+}
+
+async function acceptedBySearch(verbose) {
   // Every block found while this one was a tip names it as a parent: all are looked at, a few at a time
   const children = (verbose.childrenHashes || []).slice(0, 400);
   for (let i = 0; i < children.length; i += 8) {
@@ -102,7 +120,11 @@ async function transactions(block, at) {
 }
 
 /** A block page's data, read from the node. null when the node does not have the block. */
-export async function block(hash) {
+export function block(hash) {
+  return blockOnce(hash, () => readBlock(hash));
+}
+
+async function readBlock(hash) {
   const at = await db.chainMark();
   const b = await getBlock(hash, true);
   if (!b) return null;
@@ -118,7 +140,11 @@ export async function block(hash) {
 }
 
 /** One transaction of a block the node has, for a transaction the database no longer keeps (an old reward) */
-export async function tx(blockHash, id) {
+export function tx(blockHash, id) {
+  return txOnce(`${blockHash} ${id}`, () => readTx(blockHash, id));
+}
+
+async function readTx(blockHash, id) {
   const at = await db.chainMark();
   const b = await getBlock(blockHash, true);
   const t = b?.transactions?.find((x) => x.verboseData?.transactionId === id);

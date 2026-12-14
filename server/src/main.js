@@ -2,9 +2,10 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { streamSSE } from 'hono/streaming';
 import { serve } from '@hono/node-server';
+import { getConnInfo } from '@hono/node-server/conninfo';
 import { readFile, stat } from 'node:fs/promises';
 import { join, normalize, extname } from 'node:path';
-import { NETWORK, ADDRESS_WORD, PORT, HOST, WEB_DIR } from './config.js';
+import { NETWORK, ADDRESS_WORD, PORT, HOST, WEB_DIR, VISITOR_HEADER } from './config.js';
 import { call } from './rpc.js';
 import * as db from './db.js';
 import * as node from './node.js';
@@ -12,6 +13,7 @@ import { startPruning } from './prune.js';
 import { nodes, startCounting } from './nodes.js';
 import { blockReward, nextReward, dah, MAX_SUPPLY, BPS } from './schedule.js';
 import { readPublicAddress, isPrivateAddress } from './address.js';
+import { Busy, kept, pace, seats } from './limits.js';
 
 const app = new Hono();
 app.use('/api/*', cors());
@@ -80,10 +82,30 @@ async function summary() {
 // words can name the machine they came from.
 const guard = (fn) => async (c) => {
   try { return await fn(c); } catch (e) {
+    // More was asked for at once than the server takes on: said as that, and nothing for the log
+    if (e instanceof Busy) return c.json({ error: 'busy, try again in a moment' }, e.status, { 'retry-after': '5' });
     console.error(`${c.req.path}: ${e?.stack || e}`);
     return c.json({ error: 'not available right now' }, 503);
   }
 };
+
+// ---- how fast one visitor may ask ----
+// The address a request came from: as the proxy in front names it where there is one
+// (VISITOR_HEADER, which a visitor cannot set himself behind that proxy), else the connection's own
+const visitor = (c) => {
+  const named = VISITOR_HEADER && c.req.header(VISITOR_HEADER);
+  if (named) return named;
+  try { return getConnInfo(c).remote.address || 'unknown'; } catch { return 'unknown'; }
+};
+// What reads the database or the node for each request: 60 at once from one address, then two a
+// second. The figures every page and listing site asks for (summary, supply, nodes) are read
+// once a second for everybody and are not counted.
+const asks = pace({ perMinute: 120, burst: 60 });
+const paced = async (c, next) => {
+  if (!asks(visitor(c))) return c.json({ error: 'too many requests, try again in a moment' }, 429, { 'retry-after': '10' });
+  return next();
+};
+for (const path of ['/api/blocks', '/api/block/*', '/api/txs', '/api/tx/*', '/api/address/*', '/api/search']) app.use(path, paced);
 
 // ---- listing sites: plain numbers, in DAH ----
 const plain = (pick) => guard(async (c) => c.text(pick(await summary())));
@@ -161,15 +183,29 @@ setInterval(async () => {
   } catch { /* the node or the database is away; pages keep what they have */ }
 }, 1000);
 
-app.get('/api/live', (c) => streamSSE(c, async (stream) => {
-  let open = true;
-  const send = (data) => { stream.writeSSE({ data }).catch(() => { open = false; }); };
-  listeners.add(send);
-  stream.onAbort(() => { open = false; listeners.delete(send); });
-  try { lastLive = await readLive(); send(lastLive); } catch { /* first tick will bring it */ }
-  while (open) { await stream.sleep(15000); if (open) await stream.writeSSE({ event: 'ping', data: '' }).catch(() => { open = false; }); }
-  listeners.delete(send);
-}));
+// A page that opens gets what the pages have now. Everybody who opens in the same second shares
+// one reading of it: a thousand pages opened at once are four database reads and not four thousand.
+const liveOnce = kept({ most: 1, forMs: 1000 });
+// Open pages: six from one address (a browser's own limit for one site), a thousand in all on
+// this machine. A page that finds no place asks again by itself, as a browser does.
+const pages = seats({ each: 6, all: 1000 });
+const opens = pace({ perMinute: 30, burst: 12 });
+
+app.get('/api/live', (c) => {
+  const who = visitor(c);
+  const leave = opens(who) ? pages(who) : null;
+  if (!leave) return c.json({ error: 'too many open pages, try again in a moment' }, 429, { 'retry-after': '10' });
+  return streamSSE(c, async (stream) => {
+    let open = true;
+    const send = (data) => { stream.writeSSE({ data }).catch(() => { open = false; }); };
+    const close = () => { open = false; listeners.delete(send); leave(); };
+    listeners.add(send);
+    stream.onAbort(close);
+    try { send(await liveOnce('now', readLive)); } catch { /* first tick will bring it */ }
+    while (open) { await stream.sleep(15000); if (open) await stream.writeSSE({ event: 'ping', data: '' }).catch(() => { open = false; }); }
+    close();
+  });
+});
 
 // ---- nodes online: the count, the versions, the public nodes, and the count over time ----
 app.get('/api/nodes', guard(async (c) => c.json(await nodes(), 200, { 'cache-control': 'public, max-age=30' })));
